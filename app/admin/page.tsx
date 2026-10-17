@@ -1,6 +1,6 @@
 tsx
 "use client"
-import { useState } from "react"
+import { useState, useEffect } from "react"
 import { createClient } from "@supabase/supabase-js"
 
 const supabase = createClient(
@@ -8,37 +8,23 @@ const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
 )
 
-export default function Admin(){
-  const [t,setT]=useState("")
-  const [c,setC]=useState("News")
-  const [b,setB]=useState("")
-  const [f,setF]=useState<any>(null)
-  const [loading,setLoading]=useState(false)
-
-  async function pub(){
-    setLoading(true)
-    let u=""
-    if(f){
-      const n=Date.now()+"-"+f.name
-      await supabase.storage.from("news-images").upload(n,f)
-      u=supabase.storage.from("news-images").getPublicUrl(n).data.publicUrl
-    }
-    const {error} = await supabase.from("news").insert([{title:t,category:c,body:b,image_url:u}])
-    setLoading(false)
-    if(error) alert(error.message)
-    else alert("Published!")
-  }
-
-  return(
-    <div style={{padding:20,background:"#111",color:"#fff",minHeight:"100vh"}}>
-      <h2>Ga-Sekororo Admin</h2>
-      <input style={{width:"100%",padding:12,margin:"8px 0",color:"#000"}} placeholder="Title" onChange={e=>setT(e.target.value)}/>
-      <select style={{width:"100%",padding:12,margin:"8px 0",color:"#000"}} onChange={e=>setC(e.target.value)}>
-        <option>News</option><option>Sport</option><option>Drama</option><option>Community</option>
-      </select>
-      <input type="file" style={{margin:"8px 0"}} onChange={e=>setF(e.target.files?.[0])}/>
-      <textarea style={{width:"100%",padding:12,margin:"8px 0",height:150,color:"#000"}} placeholder="Story..." onChange={e=>setB(e.target.value)}></textarea>
-      <button style={{width:"100%",padding:14,background:"#22c55e",fontWeight:"bold"}} onClick={pub}>{loading?"Publishing...":"Publish"}</button>
+export default function Home() {
+  const [stories, setStories] = useState<any[]>([])
+  useEffect(() => {
+    supabase.from("stories").select("*").eq("status","approved").order("created_at",{ascending:false}).then(({data})=>{ if(data) setStories(data) })
+  }, [])
+  return (
+    <div style={{padding:20, fontFamily:'sans-serif'}}>
+      <h1>Ga-Sekororo Local Updates</h1>
+      <p>Community news from Limpopo</p>
+      <hr/>
+      {stories.map(s=>(
+        <div key={s.id} style={{border:'1px solid #ddd', padding:15, marginBottom:15, borderRadius:10}}>
+          <h3>{s.title}</h3>
+          <small>{s.category} | {new Date(s.created_at).toLocaleDateString()}</small>
+          <p>{s.body?.slice(0,200)}...</p>
+        </div>
+      ))}
     </div>
   )
-    }
+  }
