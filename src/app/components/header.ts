@@ -12,8 +12,13 @@ import { WeatherWidget } from './weather-widget';
         
         <!-- Zone 1: Wordmark -->
         <a href="#" class="flex items-center gap-2.5 group shrink-0">
-          <div class="w-9 h-9 rounded-lg bg-stone-900 text-stone-50 flex items-center justify-center font-serif font-bold text-lg shadow-sm">
-            GS
+          <div class="w-10 h-10 rounded-lg overflow-hidden border border-stone-200 bg-[#FBF9F5] flex items-center justify-center shadow-sm shrink-0">
+            <img
+              src="/src/assets/images/ga_sekororo_logo_1796198876170.jpg"
+              alt="Ga Sekororo Local Stories emblem"
+              class="w-full h-full object-cover"
+              referrerpolicy="no-referrer"
+            />
           </div>
           <div>
             <span class="text-lg font-bold font-serif tracking-tight text-stone-900 block leading-tight whitespace-nowrap">

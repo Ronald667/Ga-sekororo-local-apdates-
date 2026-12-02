@@ -11,8 +11,13 @@ import { StoryService } from '../services/story.service';
       <div class="max-w-7xl mx-auto px-6 grid grid-cols-1 md:grid-cols-4 gap-10 mb-12">
         <div class="space-y-4 md:col-span-1">
           <div class="flex items-center gap-2.5">
-            <div class="w-8 h-8 rounded-lg bg-amber-600 text-white flex items-center justify-center font-serif font-bold">
-              GS
+            <div class="w-9 h-9 rounded-lg overflow-hidden border border-stone-700 bg-[#FBF9F5] flex items-center justify-center shrink-0">
+              <img
+                src="/src/assets/images/ga_sekororo_logo_1796198876170.jpg"
+                alt="Ga Sekororo Local Stories emblem"
+                class="w-full h-full object-cover"
+                referrerpolicy="no-referrer"
+              />
             </div>
             <span class="text-lg font-bold font-serif text-white tracking-tight">
               Ga Sekororo
