@@ -5,7 +5,6 @@ import { FormsModule } from '@angular/forms';
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-admin-dashboard',
-  standalone: true,
   imports: [FormsModule],
   template: `
     @if (storyService.isAdminOpen()) {
@@ -18,7 +17,7 @@ import { FormsModule } from '@angular/forms';
               <span class="material-icons text-amber-400">admin_panel_settings</span>
               <h3 class="text-base font-serif font-bold">Editorial & Admin Control Center</h3>
             </div>
-            <button (click)="storyService.isAdminOpen.set(false)" class="text-stone-400 hover:text-white p-1">
+            <button type="button" (click)="storyService.isAdminOpen.set(false)" class="text-stone-400 hover:text-white p-1">
               <span class="material-icons">close</span>
             </button>
           </div>
@@ -43,6 +42,12 @@ import { FormsModule } from '@angular/forms';
 
           <!-- Tab Body -->
           <div class="p-6 overflow-y-auto flex-1 space-y-6">
+            @if (statusNotice()) {
+              <div class="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg text-xs font-medium">
+                {{ statusNotice() }}
+              </div>
+            }
+
             @if (activeTab() === 'moderation') {
               <div class="space-y-4">
                 <div class="flex items-center justify-between">
@@ -100,7 +105,7 @@ import { FormsModule } from '@angular/forms';
               <div class="space-y-4">
                 <div class="flex items-center justify-between">
                   <h4 class="text-sm font-serif font-bold text-stone-900">Manage Published Articles & Media</h4>
-                  <span class="text-xs text-stone-500 font-sans">Update pictures, videos, headlines, or remove stories.</span>
+                  <span class="text-xs text-stone-500 font-sans">Upload pictures to Supabase Storage or update headlines.</span>
                 </div>
 
                 <div class="space-y-3">
@@ -142,13 +147,13 @@ import { FormsModule } from '@angular/forms';
             }
           </div>
 
-          <!-- Edit Story Modal with Picture & Video support -->
+          <!-- Edit Story Modal with Picture & Supabase Storage Upload -->
           @if (editingStory) {
             <div class="fixed inset-0 z-60 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
               <div class="bg-white w-full max-w-xl rounded-2xl p-6 space-y-4 shadow-2xl my-auto">
                 <div class="flex items-center justify-between border-b border-stone-200 pb-3">
                   <h4 class="text-base font-serif font-bold text-stone-900">Edit News Article, Picture & Media</h4>
-                  <button (click)="editingStory = null" class="text-stone-400 hover:text-stone-900">
+                  <button type="button" (click)="editingStory = null" class="text-stone-400 hover:text-stone-900">
                     <span class="material-icons">close</span>
                   </button>
                 </div>
@@ -188,9 +193,25 @@ import { FormsModule } from '@angular/forms';
                   </div>
                 </div>
 
-                <div class="space-y-1">
-                  <span class="block text-xs font-semibold text-stone-700 uppercase">Featured Picture URL</span>
-                  <input type="text" [(ngModel)]="editingStory.imageUrl" placeholder="https://images.unsplash.com/..." class="w-full px-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-stone-900" />
+                <div class="space-y-1.5">
+                  <span class="block text-xs font-semibold text-stone-700 uppercase">Featured Picture</span>
+                  <div class="flex flex-col sm:flex-row gap-2">
+                    <input type="text" [(ngModel)]="editingStory.imageUrl" placeholder="Paste image URL or upload to Supabase..." class="flex-1 px-3 py-2 text-xs border border-stone-300 rounded-lg focus:outline-none focus:border-stone-900" />
+                    <label class="inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-stone-100 hover:bg-stone-200 text-stone-800 rounded-lg text-xs font-semibold cursor-pointer transition-colors whitespace-nowrap">
+                      <span class="material-icons text-sm">cloud_upload</span>
+                      <span>{{ isUploadingMedia() ? 'Uploading…' : 'Upload to Supabase' }}</span>
+                      <input
+                        type="file"
+                        accept="image/jpeg,image/png,image/webp,image/gif"
+                        class="hidden"
+                        [disabled]="isUploadingMedia()"
+                        (change)="onUploadStoryImage($event)"
+                      />
+                    </label>
+                  </div>
+                  @if (uploadError()) {
+                    <p class="text-xs text-red-600">{{ uploadError() }}</p>
+                  }
                 </div>
 
                 @if (editingStory.imageUrl) {
@@ -211,7 +232,7 @@ import { FormsModule } from '@angular/forms';
 
                 <div class="flex justify-end gap-3 pt-2 border-t border-stone-200">
                   <button type="button" (click)="editingStory = null" class="px-4 py-2 text-xs text-stone-600 font-medium">Cancel</button>
-                  <button type="button" (click)="saveEditedStory()" class="px-5 py-2 bg-stone-900 hover:bg-stone-800 text-white rounded-lg text-xs font-semibold transition-colors">Save Media & Story</button>
+                  <button type="button" (click)="saveEditedStory()" [disabled]="isUploadingMedia()" class="px-5 py-2 bg-stone-900 hover:bg-stone-800 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition-colors">Save Media & Story</button>
                 </div>
               </div>
             </div>
@@ -227,16 +248,40 @@ export class AdminDashboard {
   activeTab = signal<'moderation' | 'content'>('moderation');
   editingStory: Story | null = null;
   availableCategories = ['News', 'Entertainment', 'Community', 'Culture', 'Business', 'Sports'];
+  isUploadingMedia = signal(false);
+  uploadError = signal<string | null>(null);
+  statusNotice = signal<string | null>(null);
 
   pendingCount = () => {
     return this.storyService.submissions().filter(s => s.status === 'Pending').length;
   };
 
   startEditStory(story: Story) {
+    this.uploadError.set(null);
     this.editingStory = { 
       ...story, 
       categories: story.categories ? [...story.categories] : [story.category || 'News'] 
     };
+  }
+
+  async onUploadStoryImage(event: Event) {
+    if (!this.editingStory) return;
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+
+    this.isUploadingMedia.set(true);
+    this.uploadError.set(null);
+
+    const res = await this.storyService.uploadMedia(file, 'stories');
+    this.isUploadingMedia.set(false);
+
+    if (res.url && this.editingStory) {
+      this.editingStory.imageUrl = res.url;
+    } else {
+      this.uploadError.set(res.error || 'Could not upload image.');
+    }
+    input.value = '';
   }
 
   toggleCategory(cat: string) {
@@ -265,6 +310,7 @@ export class AdminDashboard {
     }
     this.storyService.updateStory(this.editingStory);
     this.editingStory = null;
-    alert('Story, media and categories updated successfully!');
+    this.statusNotice.set('Story, media and categories updated successfully!');
+    setTimeout(() => this.statusNotice.set(null), 3000);
   }
 }

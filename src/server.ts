@@ -5,15 +5,22 @@ import {
   writeResponseToNodeResponse,
 } from '@angular/ssr/node';
 import express from 'express';
-import {join} from 'node:path';
+import { basename, join } from 'node:path';
 import { GoogleGenAI } from '@google/genai';
+import {
+  getSupabaseClient,
+  getSupabaseUrl,
+  hasServiceRoleKey,
+  isSupabaseConfigured,
+  SUPABASE_BUCKET,
+} from './lib/supabase';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
 
 const app = express();
 const angularApp = new AngularNodeAppEngine();
 
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
 
 // Initialize Gemini API client
 const ai = new GoogleGenAI({
@@ -22,6 +29,561 @@ const ai = new GoogleGenAI({
     headers: {
       'User-Agent': 'aistudio-build',
     }
+  }
+});
+
+const ALLOWED_MEDIA_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'audio/mpeg',
+  'audio/mp4',
+  'audio/wav',
+  'audio/ogg',
+  'video/mp4',
+  'video/webm',
+]);
+
+const ALLOWED_UPLOAD_FOLDERS = new Set([
+  'stories',
+  'gallery',
+  'podcasts',
+  'submissions',
+  'uploads',
+]);
+
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+
+function getErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+  return fallback;
+}
+
+function sanitizeUrl(
+  value: unknown,
+  fallback = '/src/assets/images/hero_sekororo_valley_1790237855080.jpg'
+): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/assets/')) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {
+    return fallback;
+  }
+  return fallback;
+}
+
+function sanitizeFileName(rawName: string): string {
+  const base = basename(rawName || 'upload.bin');
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return cleaned.slice(0, 120) || 'upload.bin';
+}
+
+function isValidEmail(email: unknown): email is string {
+  if (typeof email !== 'string') return false;
+  const trimmed = email.trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed) && trimmed.length <= 254;
+}
+
+// Supabase status check (never returns keys)
+app.get('/api/supabase/status', (_req, res) => {
+  res.json({
+    configured: isSupabaseConfigured(),
+    hasServiceRoleKey: hasServiceRoleKey(),
+    projectUrl: getSupabaseUrl(),
+    bucket: SUPABASE_BUCKET,
+  });
+});
+
+// Upload image/audio/video to Supabase Storage
+app.post('/api/storage/upload', async (req, res) => {
+  try {
+    const supabase = getSupabaseClient();
+    if (!supabase) {
+      res.status(503).json({
+        success: false,
+        error:
+          'Supabase API key is not configured yet. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const { fileName, contentType, dataBase64, folder } = req.body ?? {};
+    if (
+      typeof fileName !== 'string' ||
+      typeof contentType !== 'string' ||
+      typeof dataBase64 !== 'string'
+    ) {
+      res.status(400).json({ success: false, error: 'Missing file payload fields.' });
+      return;
+    }
+
+    if (!ALLOWED_MEDIA_MIME_TYPES.has(contentType)) {
+      res.status(400).json({
+        success: false,
+        error: 'Unsupported file format. Upload JPG, PNG, WebP, GIF, MP4, WebM, MP3, or WAV.',
+      });
+      return;
+    }
+
+    const targetFolder =
+      typeof folder === 'string' && ALLOWED_UPLOAD_FOLDERS.has(folder) ? folder : 'uploads';
+
+    const cleanBase64 = dataBase64.includes(',') ? dataBase64.split(',')[1] ?? '' : dataBase64;
+    const buffer = Buffer.from(cleanBase64, 'base64');
+    if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+      res.status(400).json({
+        success: false,
+        error: 'File must be between 1 byte and 20 MB.',
+      });
+      return;
+    }
+
+    if (hasServiceRoleKey()) {
+      const { error: bucketError } = await supabase.storage.createBucket(SUPABASE_BUCKET, {
+        public: true,
+      });
+      if (bucketError && !bucketError.message.toLowerCase().includes('already exists')) {
+        console.warn('Supabase createBucket warning:', bucketError.message);
+      }
+    }
+
+    const safeName = sanitizeFileName(fileName);
+    const objectPath = `${targetFolder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}_${safeName}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from(SUPABASE_BUCKET)
+      .upload(objectPath, buffer, {
+        contentType,
+        upsert: false,
+      });
+
+    if (uploadError) {
+      res.status(500).json({ success: false, error: uploadError.message });
+      return;
+    }
+
+    const { data: urlData } = supabase.storage.from(SUPABASE_BUCKET).getPublicUrl(objectPath);
+    res.json({
+      success: true,
+      url: urlData.publicUrl,
+      path: objectPath,
+      bucket: SUPABASE_BUCKET,
+    });
+  } catch (error: unknown) {
+    console.error('Supabase storage upload error:', error);
+    res.status(500).json({
+      success: false,
+      error: getErrorMessage(error, 'Failed to upload file to Supabase Storage'),
+    });
+  }
+});
+
+// Load persisted stories, comments, events, submissions, and gallery from Supabase
+app.get('/api/data/bootstrap', async (_req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ configured: false, synced: false });
+    return;
+  }
+
+  try {
+    const [storiesRes, commentsRes, eventsRes, submissionsRes, galleryRes] = await Promise.all([
+      supabase.from('stories').select('*').order('created_at', { ascending: false }),
+      supabase.from('comments').select('*').order('created_at', { ascending: false }),
+      supabase.from('events').select('*').order('created_at', { ascending: false }),
+      supabase.from('submissions').select('*').order('created_at', { ascending: false }),
+      supabase.from('gallery_items').select('*').order('created_at', { ascending: false }),
+    ]);
+
+    if (storiesRes.error) {
+      res.json({
+        configured: true,
+        synced: false,
+        reason: storiesRes.error.message,
+      });
+      return;
+    }
+
+    const commentsByStory = new Map<string, { id: string; author: string; text: string; date: string }[]>();
+    for (const c of commentsRes.data ?? []) {
+      const storyId = String(c['story_id'] ?? '');
+      if (!storyId) continue;
+      const list = commentsByStory.get(storyId) ?? [];
+      list.push({
+        id: String(c['id']),
+        author: String(c['author'] ?? 'Community Member'),
+        text: String(c['text'] ?? ''),
+        date: String(c['date'] ?? 'Recently'),
+      });
+      commentsByStory.set(storyId, list);
+    }
+
+    const stories = (storiesRes.data ?? []).map((row) => ({
+      id: String(row['id']),
+      title: String(row['title'] ?? ''),
+      excerpt: String(row['excerpt'] ?? ''),
+      content: String(row['content'] ?? ''),
+      category: String(row['category'] ?? 'News'),
+      categories: Array.isArray(row['categories'])
+        ? row['categories'].map(String)
+        : [String(row['category'] ?? 'News')],
+      author: String(row['author'] ?? 'Ga-Sekororo Editorial'),
+      date: String(row['date'] ?? 'Today'),
+      readTime: String(row['read_time'] ?? '3 min read'),
+      imageUrl: sanitizeUrl(row['image_url']),
+      isFeatured: Boolean(row['is_featured']),
+      views: Number(row['views'] ?? 0),
+      likes: Number(row['likes'] ?? 0),
+      comments: commentsByStory.get(String(row['id'])) ?? [],
+    }));
+
+    const events = (eventsRes.data ?? []).map((row) => ({
+      id: String(row['id']),
+      title: String(row['title'] ?? ''),
+      category: String(row['category'] ?? 'Cultural'),
+      date: String(row['date'] ?? ''),
+      time: String(row['time'] ?? ''),
+      location: String(row['location'] ?? ''),
+      organizer: String(row['organizer'] ?? ''),
+      description: String(row['description'] ?? ''),
+    }));
+
+    const submissions = (submissionsRes.data ?? []).map((row) => ({
+      id: String(row['id']),
+      type: String(row['type'] ?? 'Story'),
+      title: String(row['title'] ?? ''),
+      submitter: String(row['submitter'] ?? ''),
+      email: String(row['email'] ?? ''),
+      content: String(row['content'] ?? ''),
+      category: String(row['category'] ?? 'News'),
+      date: String(row['date'] ?? 'Today'),
+      status: String(row['status'] ?? 'Pending'),
+      mediaUrl: row['media_url'] ? sanitizeUrl(row['media_url']) : undefined,
+    }));
+
+    const gallery = (galleryRes.data ?? []).map((row) => ({
+      id: String(row['id']),
+      title: String(row['title'] ?? ''),
+      category: String(row['category'] ?? 'Local Events'),
+      type: row['type'] === 'video' ? 'video' : 'image',
+      url: sanitizeUrl(row['url']),
+      thumbnailUrl: sanitizeUrl(row['thumbnail_url'] ?? row['url']),
+      description: String(row['description'] ?? ''),
+      date: String(row['date'] ?? 'Today'),
+    }));
+
+    res.json({
+      configured: true,
+      synced: true,
+      stories,
+      events,
+      submissions,
+      gallery,
+    });
+  } catch (error: unknown) {
+    console.error('Supabase bootstrap error:', error);
+    res.json({
+      configured: true,
+      synced: false,
+      reason: getErrorMessage(error, 'Failed to query Supabase'),
+    });
+  }
+});
+
+// Create or upsert a story in Supabase
+app.post('/api/stories', async (req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false });
+    return;
+  }
+
+  try {
+    const body = req.body ?? {};
+    const id = typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `story_${Date.now()}`;
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 300) : '';
+    const content = typeof body.content === 'string' ? body.content.trim() : '';
+    if (!title || !content) {
+      res.status(400).json({ success: false, error: 'Title and content are required.' });
+      return;
+    }
+
+    const category = typeof body.category === 'string' && body.category.trim() ? body.category.trim() : 'News';
+    const categories = Array.isArray(body.categories) && body.categories.length > 0
+      ? body.categories.map((c: unknown) => String(c).trim()).filter(Boolean)
+      : [category];
+
+    const { error } = await supabase.from('stories').upsert({
+      id,
+      title,
+      excerpt: typeof body.excerpt === 'string' ? body.excerpt.trim().slice(0, 500) : content.slice(0, 140),
+      content,
+      category,
+      categories,
+      author: typeof body.author === 'string' && body.author.trim() ? body.author.trim().slice(0, 120) : 'Ga-Sekororo Editorial',
+      date: typeof body.date === 'string' && body.date.trim() ? body.date.trim() : 'Today',
+      read_time: typeof body.readTime === 'string' && body.readTime.trim() ? body.readTime.trim() : '3 min read',
+      image_url: sanitizeUrl(body.imageUrl),
+      is_featured: Boolean(body.isFeatured),
+      views: Number.isFinite(Number(body.views)) ? Number(body.views) : 1,
+      likes: Number.isFinite(Number(body.likes)) ? Number(body.likes) : 0,
+    });
+
+    if (error) {
+      res.status(500).json({ success: false, persisted: false, error: error.message });
+      return;
+    }
+
+    res.json({ success: true, persisted: true, id });
+  } catch (error: unknown) {
+    res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to save story') });
+  }
+});
+
+// Update an existing story in Supabase
+app.patch('/api/stories/:id', async (req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false });
+    return;
+  }
+
+  try {
+    const id = req.params['id'];
+    const body = req.body ?? {};
+    const updates: Record<string, unknown> = {};
+
+    if (typeof body.title === 'string' && body.title.trim()) updates['title'] = body.title.trim().slice(0, 300);
+    if (typeof body.excerpt === 'string') updates['excerpt'] = body.excerpt.trim().slice(0, 500);
+    if (typeof body.content === 'string') updates['content'] = body.content.trim();
+    if (typeof body.category === 'string' && body.category.trim()) updates['category'] = body.category.trim();
+    if (Array.isArray(body.categories)) {
+      updates['categories'] = body.categories.map((c: unknown) => String(c).trim()).filter(Boolean);
+    }
+    if (typeof body.author === 'string' && body.author.trim()) updates['author'] = body.author.trim().slice(0, 120);
+    if (typeof body.imageUrl === 'string') updates['image_url'] = sanitizeUrl(body.imageUrl);
+    if (typeof body.likes === 'number' && Number.isFinite(body.likes)) updates['likes'] = body.likes;
+    if (typeof body.views === 'number' && Number.isFinite(body.views)) updates['views'] = body.views;
+
+    const { error } = await supabase.from('stories').update(updates).eq('id', id);
+    if (error) {
+      res.status(500).json({ success: false, persisted: false, error: error.message });
+      return;
+    }
+
+    res.json({ success: true, persisted: true });
+  } catch (error: unknown) {
+    res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to update story') });
+  }
+});
+
+// Delete a story in Supabase
+app.delete('/api/stories/:id', async (req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false });
+    return;
+  }
+
+  try {
+    const id = req.params['id'];
+    await supabase.from('comments').delete().eq('story_id', id);
+    const { error } = await supabase.from('stories').delete().eq('id', id);
+    if (error) {
+      res.status(500).json({ success: false, persisted: false, error: error.message });
+      return;
+    }
+
+    res.json({ success: true, persisted: true });
+  } catch (error: unknown) {
+    res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to delete story') });
+  }
+});
+
+// Add a comment to a story in Supabase
+app.post('/api/stories/:id/comments', async (req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false });
+    return;
+  }
+
+  try {
+    const storyId = req.params['id'];
+    const body = req.body ?? {};
+    const text = typeof body.text === 'string' ? body.text.trim().slice(0, 1500) : '';
+    if (!text) {
+      res.status(400).json({ success: false, error: 'Comment text is required.' });
+      return;
+    }
+
+    const { error } = await supabase.from('comments').insert({
+      id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `c_${Date.now()}`,
+      story_id: storyId,
+      author: typeof body.author === 'string' && body.author.trim() ? body.author.trim().slice(0, 120) : 'Community Member',
+      text,
+      date: typeof body.date === 'string' && body.date.trim() ? body.date.trim() : 'Just now',
+    });
+
+    if (error) {
+      res.status(500).json({ success: false, persisted: false, error: error.message });
+      return;
+    }
+
+    res.json({ success: true, persisted: true });
+  } catch (error: unknown) {
+    res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to save comment') });
+  }
+});
+
+// Create a community event in Supabase
+app.post('/api/events', async (req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false });
+    return;
+  }
+
+  try {
+    const body = req.body ?? {};
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
+    if (!title) {
+      res.status(400).json({ success: false, error: 'Event title is required.' });
+      return;
+    }
+
+    const { error } = await supabase.from('events').upsert({
+      id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `e_${Date.now()}`,
+      title,
+      category: typeof body.category === 'string' ? body.category.trim() : 'Cultural',
+      date: typeof body.date === 'string' ? body.date.trim() : '',
+      time: typeof body.time === 'string' ? body.time.trim() : '',
+      location: typeof body.location === 'string' ? body.location.trim() : '',
+      organizer: typeof body.organizer === 'string' ? body.organizer.trim() : '',
+      description: typeof body.description === 'string' ? body.description.trim() : '',
+    });
+
+    if (error) {
+      res.status(500).json({ success: false, persisted: false, error: error.message });
+      return;
+    }
+
+    res.json({ success: true, persisted: true });
+  } catch (error: unknown) {
+    res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to save event') });
+  }
+});
+
+// Create or update moderation status of submissions in Supabase
+app.post('/api/submissions', async (req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false });
+    return;
+  }
+
+  try {
+    const body = req.body ?? {};
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 250) : '';
+    if (!title) {
+      res.status(400).json({ success: false, error: 'Submission title is required.' });
+      return;
+    }
+
+    const { error } = await supabase.from('submissions').upsert({
+      id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `sub_${Date.now()}`,
+      type: typeof body.type === 'string' ? body.type : 'Story',
+      title,
+      submitter: typeof body.submitter === 'string' ? body.submitter.trim() : 'Community Contributor',
+      email: typeof body.email === 'string' ? body.email.trim() : '',
+      content: typeof body.content === 'string' ? body.content.trim() : '',
+      category: typeof body.category === 'string' ? body.category.trim() : 'News',
+      date: typeof body.date === 'string' ? body.date.trim() : 'Today',
+      status: typeof body.status === 'string' ? body.status : 'Pending',
+      media_url: body.mediaUrl ? sanitizeUrl(body.mediaUrl) : null,
+    });
+
+    if (error) {
+      res.status(500).json({ success: false, persisted: false, error: error.message });
+      return;
+    }
+
+    res.json({ success: true, persisted: true });
+  } catch (error: unknown) {
+    res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to save submission') });
+  }
+});
+
+app.patch('/api/submissions/:id', async (req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false });
+    return;
+  }
+
+  try {
+    const id = req.params['id'];
+    const status = req.body?.status;
+    if (status !== 'Pending' && status !== 'Approved' && status !== 'Rejected') {
+      res.status(400).json({ success: false, error: 'Invalid submission status.' });
+      return;
+    }
+
+    const { error } = await supabase.from('submissions').update({ status }).eq('id', id);
+    if (error) {
+      res.status(500).json({ success: false, persisted: false, error: error.message });
+      return;
+    }
+
+    res.json({ success: true, persisted: true });
+  } catch (error: unknown) {
+    res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to update submission') });
+  }
+});
+
+// Subscribe to weekly newsletter in Supabase
+app.post('/api/newsletter/subscribe', async (req, res) => {
+  const email = req.body?.email;
+  if (!isValidEmail(email)) {
+    res.status(400).json({ success: false, error: 'Please enter a valid email address.' });
+    return;
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false, email: normalizedEmail });
+    return;
+  }
+
+  try {
+    const { error } = await supabase
+      .from('newsletter_subscribers')
+      .upsert({ email: normalizedEmail }, { onConflict: 'email' });
+
+    if (error) {
+      console.warn('Newsletter table insert skipped:', error.message);
+      res.json({ success: true, persisted: false, email: normalizedEmail });
+      return;
+    }
+
+    res.json({ success: true, persisted: true, email: normalizedEmail });
+  } catch (error: unknown) {
+    res.status(500).json({
+      success: false,
+      error: getErrorMessage(error, 'Failed to subscribe to newsletter'),
+    });
   }
 });
 
@@ -43,14 +605,17 @@ app.post('/api/ai/generate-story', async (req, res) => {
     const text = response.text || '{}';
     const storyData = JSON.parse(text);
     res.json({ success: true, story: storyData });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Error generating story with Gemini:', error);
-    res.status(500).json({ success: false, error: error.message || 'Failed to generate story' });
+    res.status(500).json({
+      success: false,
+      error: getErrorMessage(error, 'Failed to generate story'),
+    });
   }
 });
 
 // API endpoint to fetch latest news using Google Search grounding
-app.post('/api/ai/fetch-google-news', async (req, res) => {
+app.post('/api/ai/fetch-google-news', async (_req, res) => {
   try {
     const systemPrompt = `You are the automated Google News Intelligence gathering agent for "Ga Sekororo Local Stories". Search Google for recent news, agricultural updates, traditional council announcements, or regional developments in Ga-Sekororo, Tzaneen, and Limpopo Province. Synthesize the findings into a fresh, compelling news article. Return a JSON object with keys: title, excerpt, content, author, readTime, category.`;
 
@@ -67,22 +632,24 @@ app.post('/api/ai/fetch-google-news', async (req, res) => {
     const text = response.text || '{}';
     const storyData = JSON.parse(text);
     
-    // Extract grounding sources if available
     const candidate = response.candidates?.[0];
     const groundingMetadata = candidate?.groundingMetadata;
     const searchChunks = groundingMetadata?.groundingChunks || [];
 
     res.json({ success: true, story: storyData, sources: searchChunks });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Error fetching Google news with grounding:', error);
-    res.status(500).json({ success: false, error: error.message || 'Failed to fetch Google news' });
+    res.status(500).json({
+      success: false,
+      error: getErrorMessage(error, 'Failed to fetch Google news'),
+    });
   }
 });
 
 // API endpoint for Sekororo AI Reporter / Cultural Guide Q&A
 app.post('/api/ai/ask-reporter', async (req, res) => {
   try {
-    const { question, history } = req.body;
+    const { question } = req.body;
     const systemPrompt = `You are "Mmanapo", the Sekororo AI Reporter and Cultural Guide. You have deep knowledge of Ga-Sekororo history, traditional customs of the Lobedu and Northern Sotho communities, local leadership under the Sekororo Traditional Council, tourism attractions around the Blyde River Canyon, local farming (avocado, mango, citrus), and community news. Answer questions politely, warmly, and knowledgeably with a local touch.`;
 
     const response = await ai.models.generateContent({
@@ -94,9 +661,12 @@ app.post('/api/ai/ask-reporter', async (req, res) => {
     });
 
     res.json({ success: true, answer: response.text || 'No response generated.' });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('Error in AI reporter:', error);
-    res.status(500).json({ success: false, error: error.message || 'Failed to get answer' });
+    res.status(500).json({
+      success: false,
+      error: getErrorMessage(error, 'Failed to get answer'),
+    });
   }
 });
 

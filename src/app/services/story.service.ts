@@ -1,4 +1,5 @@
-import { Injectable, signal } from '@angular/core';
+import { Injectable, PLATFORM_ID, inject, signal } from '@angular/core';
+import { isPlatformBrowser } from '@angular/common';
 
 export interface Comment {
   id: string;
@@ -323,7 +324,14 @@ export class StoryService {
     '🎶 Annual Heritage Celebration draws record crowds with traditional drumming and dance troupes.'
   ]);
 
+  private platformId = inject(PLATFORM_ID);
+  supabaseConfigured = signal<boolean>(false);
+
   constructor() {
+    if (!isPlatformBrowser(this.platformId)) {
+      return;
+    }
+
     try {
       const saved = localStorage.getItem('sekororo_bookmarks');
       if (saved) {
@@ -341,42 +349,147 @@ export class StoryService {
       if (savedSubmissions) {
         this.submissions.set(JSON.parse(savedSubmissions));
       }
-    } catch (e) {}
+    } catch {
+      // Ignore unavailable browser storage
+    }
+
+    void this.syncFromSupabase();
+  }
+
+  private async syncFromSupabase(): Promise<void> {
+    try {
+      const res = await fetch('/api/data/bootstrap');
+      if (!res.ok) return;
+      const data = await res.json();
+      this.supabaseConfigured.set(Boolean(data.configured));
+
+      if (data.synced) {
+        if (Array.isArray(data.stories) && data.stories.length > 0) {
+          this.stories.set(data.stories);
+        }
+        if (Array.isArray(data.events) && data.events.length > 0) {
+          this.events.set(data.events);
+        }
+        if (Array.isArray(data.submissions) && data.submissions.length > 0) {
+          this.submissions.set(data.submissions);
+        }
+        if (Array.isArray(data.gallery) && data.gallery.length > 0) {
+          this.gallery.set(data.gallery);
+        }
+        this.saveToStorage();
+      }
+    } catch {
+      // Fallback gracefully to local content
+    }
+  }
+
+  private postJson(url: string, method: 'POST' | 'PATCH' | 'DELETE', payload?: unknown): void {
+    if (!isPlatformBrowser(this.platformId)) return;
+    void fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: payload !== undefined ? JSON.stringify(payload) : undefined,
+    }).catch(() => undefined);
   }
 
   saveToStorage() {
+    if (!isPlatformBrowser(this.platformId)) return;
     try {
       localStorage.setItem('sekororo_stories', JSON.stringify(this.stories()));
       localStorage.setItem('sekororo_events', JSON.stringify(this.events()));
       localStorage.setItem('sekororo_submissions', JSON.stringify(this.submissions()));
-    } catch (e) {}
+    } catch {
+      // Ignore quota errors
+    }
+  }
+
+  async uploadMedia(
+    file: File,
+    folder: 'stories' | 'gallery' | 'podcasts' | 'submissions' | 'uploads' = 'stories'
+  ): Promise<{ url?: string; error?: string }> {
+    try {
+      const dataBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('Failed to read selected file'));
+        reader.readAsDataURL(file);
+      });
+
+      const res = await fetch('/api/storage/upload', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name,
+          contentType: file.type || 'image/jpeg',
+          dataBase64,
+          folder,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { error: data.error || 'Upload failed' };
+      }
+      return { url: data.url };
+    } catch {
+      return { error: 'Network error while uploading media' };
+    }
+  }
+
+  async subscribeNewsletter(email: string): Promise<{ success: boolean; error?: string }> {
+    try {
+      const res = await fetch('/api/newsletter/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        return { success: false, error: data.error || 'Subscription failed' };
+      }
+      return { success: true };
+    } catch {
+      return { success: false, error: 'Unable to subscribe right now. Please try again.' };
+    }
   }
 
   toggleBookmark(id: string) {
     this.bookmarkedIds.update(ids => {
       const exists = ids.includes(id);
       const updated = exists ? ids.filter(i => i !== id) : [...ids, id];
-      try {
-        localStorage.setItem('sekororo_bookmarks', JSON.stringify(updated));
-      } catch (e) {}
+      if (isPlatformBrowser(this.platformId)) {
+        try {
+          localStorage.setItem('sekororo_bookmarks', JSON.stringify(updated));
+        } catch {
+          // Ignore storage error
+        }
+      }
       return updated;
     });
   }
 
+  submitNewStory(newStory: Story) {
+    this.stories.update(list => [newStory, ...list]);
+    this.saveToStorage();
+    this.postJson('/api/stories', 'POST', newStory);
+  }
+
   addComment(storyId: string, author: string, text: string) {
+    const newComment: Comment = {
+      id: 'c_' + Date.now(),
+      author: author || 'Community Member',
+      text,
+      date: 'Just now'
+    };
+
     this.stories.update(list => list.map(s => {
       if (s.id === storyId) {
-        const newComment: Comment = {
-          id: 'c_' + Date.now(),
-          author: author || 'Community Member',
-          text,
-          date: 'Just now'
-        };
         return { ...s, comments: [newComment, ...s.comments] };
       }
       return s;
     }));
     this.saveToStorage();
+    this.postJson(`/api/stories/${encodeURIComponent(storyId)}/comments`, 'POST', newComment);
 
     const currentActive = this.activeStoryModal();
     if (currentActive && currentActive.id === storyId) {
@@ -386,13 +499,16 @@ export class StoryService {
   }
 
   likeStory(storyId: string) {
+    let nextLikes = 0;
     this.stories.update(list => list.map(s => {
       if (s.id === storyId) {
-        return { ...s, likes: s.likes + 1 };
+        nextLikes = s.likes + 1;
+        return { ...s, likes: nextLikes };
       }
       return s;
     }));
     this.saveToStorage();
+    this.postJson(`/api/stories/${encodeURIComponent(storyId)}`, 'PATCH', { likes: nextLikes });
 
     const currentActive = this.activeStoryModal();
     if (currentActive && currentActive.id === storyId) {
@@ -410,6 +526,7 @@ export class StoryService {
     };
     this.submissions.update(list => [newItem, ...list]);
     this.saveToStorage();
+    this.postJson('/api/submissions', 'POST', newItem);
   }
 
   approveSubmission(id: string) {
@@ -434,11 +551,20 @@ export class StoryService {
         comments: []
       };
       this.stories.update(list => [newStory, ...list]);
+      this.postJson('/api/stories', 'POST', newStory);
     } else if (sub.type === 'Event') {
+      const allowedEventCategories: CommunityEvent['category'][] = [
+        'Cultural',
+        'Sports',
+        'Business',
+        'Community Meeting',
+        'Music & Arts',
+      ];
+      const matchedCat = allowedEventCategories.find(c => c === sub.category) ?? 'Cultural';
       const newEvent: CommunityEvent = {
         id: 'ev_' + Date.now(),
         title: sub.title,
-        category: (sub.category as any) || 'Cultural',
+        category: matchedCat,
         date: '2026-10-30',
         time: '10:00 AM',
         location: 'Ga-Sekororo Community Center',
@@ -446,15 +572,18 @@ export class StoryService {
         description: sub.content
       };
       this.events.update(list => [newEvent, ...list]);
+      this.postJson('/api/events', 'POST', newEvent);
     }
 
     this.submissions.update(list => list.map(s => s.id === id ? { ...s, status: 'Approved' } : s));
     this.saveToStorage();
+    this.postJson(`/api/submissions/${encodeURIComponent(id)}`, 'PATCH', { status: 'Approved' });
   }
 
   rejectSubmission(id: string) {
     this.submissions.update(list => list.map(s => s.id === id ? { ...s, status: 'Rejected' } : s));
     this.saveToStorage();
+    this.postJson(`/api/submissions/${encodeURIComponent(id)}`, 'PATCH', { status: 'Rejected' });
   }
 
   addEvent(event: Omit<CommunityEvent, 'id'>) {
@@ -464,16 +593,19 @@ export class StoryService {
     };
     this.events.update(list => [newEvent, ...list]);
     this.saveToStorage();
+    this.postJson('/api/events', 'POST', newEvent);
   }
 
   updateStory(updatedStory: Story) {
     this.stories.update(list => list.map(s => s.id === updatedStory.id ? updatedStory : s));
     this.saveToStorage();
+    this.postJson(`/api/stories/${encodeURIComponent(updatedStory.id)}`, 'PATCH', updatedStory);
   }
 
   deleteStory(id: string) {
     this.stories.update(list => list.filter(s => s.id !== id));
     this.saveToStorage();
+    this.postJson(`/api/stories/${encodeURIComponent(id)}`, 'DELETE');
   }
 
   async generateAiStory(prompt: string, category: string): Promise<Story | null> {
@@ -503,6 +635,7 @@ export class StoryService {
         };
         this.stories.update(list => [newStory, ...list]);
         this.saveToStorage();
+        this.postJson('/api/stories', 'POST', newStory);
         return newStory;
       }
     } catch (e) {
@@ -537,6 +670,7 @@ export class StoryService {
         };
         this.stories.update(list => [newStory, ...list]);
         this.saveToStorage();
+        this.postJson('/api/stories', 'POST', newStory);
         return newStory;
       }
     } catch (e) {

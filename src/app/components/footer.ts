@@ -1,10 +1,10 @@
-import { ChangeDetectionStrategy, Component, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { StoryService } from '../services/story.service';
 
 @Component({
   changeDetection: ChangeDetectionStrategy.OnPush,
   selector: 'app-footer',
-  standalone: true,
   imports: [FormsModule],
   template: `
     <footer class="bg-stone-900 text-stone-300 pt-16 pb-12 mt-20 border-t border-stone-800">
@@ -53,17 +53,21 @@ import { FormsModule } from '@angular/forms';
                 [(ngModel)]="email"
                 name="email"
                 required
+                aria-label="Email address for weekly newsletter"
                 placeholder="Enter your email address..."
                 class="flex-1 px-3.5 py-2.5 text-xs bg-stone-800 border border-stone-700 text-white rounded-lg focus:outline-none focus:border-amber-500 transition-colors"
               />
               <button 
                 type="submit"
-                [disabled]="!email.trim()"
+                [disabled]="!email.trim() || isSubmitting()"
                 class="px-5 py-2.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold transition-colors whitespace-nowrap shadow-sm"
               >
-                Subscribe
+                {{ isSubmitting() ? 'Subscribing…' : 'Subscribe' }}
               </button>
             </form>
+            @if (errorMessage()) {
+              <p class="text-xs text-red-400">{{ errorMessage() }}</p>
+            }
           }
         </div>
       </div>
@@ -82,12 +86,28 @@ import { FormsModule } from '@angular/forms';
   `
 })
 export class Footer {
+  private storyService = inject(StoryService);
+
   email = '';
   isSubscribed = signal(false);
+  isSubmitting = signal(false);
+  errorMessage = signal<string | null>(null);
 
-  onSubscribe() {
-    if (!this.email.trim()) return;
-    this.isSubscribed.set(true);
-    this.email = '';
+  async onSubscribe() {
+    const trimmed = this.email.trim();
+    if (!trimmed || this.isSubmitting()) return;
+
+    this.isSubmitting.set(true);
+    this.errorMessage.set(null);
+
+    const result = await this.storyService.subscribeNewsletter(trimmed);
+    this.isSubmitting.set(false);
+
+    if (result.success) {
+      this.isSubscribed.set(true);
+      this.email = '';
+    } else {
+      this.errorMessage.set(result.error || 'Please enter a valid email address.');
+    }
   }
 }
