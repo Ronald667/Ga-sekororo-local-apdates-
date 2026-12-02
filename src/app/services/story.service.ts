@@ -364,15 +364,52 @@ export class StoryService {
       this.supabaseConfigured.set(Boolean(data.configured));
 
       if (data.synced) {
-        if (Array.isArray(data.stories) && data.stories.length > 0) {
-          this.stories.set(data.stories);
+        const remoteStories: Story[] = Array.isArray(data.stories) ? data.stories : [];
+        const localStories = this.stories();
+
+        if (remoteStories.length === 0 && localStories.length > 0) {
+          await fetch('/api/stories/bulk', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ stories: localStories }),
+          }).catch(() => undefined);
+        } else if (remoteStories.length > 0) {
+          const remoteIds = new Set(remoteStories.map(s => s.id));
+          const initialIds = new Set(['1', '2', '3', '4', '5']);
+          const unsyncedLocal = localStories.filter(
+            s => !remoteIds.has(s.id) && !initialIds.has(s.id)
+          );
+
+          if (unsyncedLocal.length > 0) {
+            await fetch('/api/stories/bulk', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ stories: unsyncedLocal }),
+            }).catch(() => undefined);
+            this.stories.set([...unsyncedLocal, ...remoteStories]);
+          } else {
+            this.stories.set(remoteStories);
+          }
         }
+
         if (Array.isArray(data.events) && data.events.length > 0) {
           this.events.set(data.events);
         }
-        if (Array.isArray(data.submissions) && data.submissions.length > 0) {
-          this.submissions.set(data.submissions);
+
+        const remoteSubmissions: SubmissionItem[] = Array.isArray(data.submissions) ? data.submissions : [];
+        const localSubmissions = this.submissions();
+        const remoteSubIds = new Set(remoteSubmissions.map(s => s.id));
+        const initialSubIds = new Set(['sub1', 'sub2']);
+        const unsyncedSubs = localSubmissions.filter(
+          s => !remoteSubIds.has(s.id) && !initialSubIds.has(s.id)
+        );
+        for (const sub of unsyncedSubs) {
+          this.postJson('/api/submissions', 'POST', sub);
         }
+        if (remoteSubmissions.length > 0 || unsyncedSubs.length > 0) {
+          this.submissions.set([...unsyncedSubs, ...remoteSubmissions]);
+        }
+
         if (Array.isArray(data.gallery) && data.gallery.length > 0) {
           this.gallery.set(data.gallery);
         }
@@ -426,6 +463,9 @@ export class StoryService {
         }),
       });
 
+      if (res.status === 413) {
+        return { error: 'File is too large (max 4 MB).' };
+      }
       const data = await res.json();
       if (!res.ok || !data.success) {
         return { error: data.error || 'Upload failed' };
@@ -573,6 +613,20 @@ export class StoryService {
       };
       this.events.update(list => [newEvent, ...list]);
       this.postJson('/api/events', 'POST', newEvent);
+    } else if (sub.type === 'Media' && sub.mediaUrl) {
+      const isVideo = /\.(mp4|webm)(\?|$)/i.test(sub.mediaUrl);
+      const newGalleryItem: GalleryItem = {
+        id: 'gal_' + Date.now(),
+        title: sub.title,
+        category: 'Local Events',
+        type: isVideo ? 'video' : 'image',
+        url: sub.mediaUrl,
+        thumbnailUrl: isVideo ? '/src/assets/images/hero_sekororo_valley_1790237855080.jpg' : sub.mediaUrl,
+        description: sub.content,
+        date: 'Today',
+      };
+      this.gallery.update(list => [newGalleryItem, ...list]);
+      this.postJson('/api/gallery', 'POST', newGalleryItem);
     }
 
     this.submissions.update(list => list.map(s => s.id === id ? { ...s, status: 'Approved' } : s));

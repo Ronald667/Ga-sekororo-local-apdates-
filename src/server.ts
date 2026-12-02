@@ -301,6 +301,59 @@ app.get('/api/data/bootstrap', async (_req, res) => {
   }
 });
 
+// Bulk upsert stories into Supabase (used for initial sync & localStorage migration)
+app.post('/api/stories/bulk', async (req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false });
+    return;
+  }
+
+  try {
+    const items = Array.isArray(req.body?.stories) ? req.body.stories : [];
+    const rows = items
+      .filter((item: Record<string, unknown>) => typeof item?.['id'] === 'string' && typeof item?.['title'] === 'string')
+      .slice(0, 100)
+      .map((item: Record<string, unknown>) => {
+        const category = typeof item['category'] === 'string' && item['category'].trim() ? item['category'].trim() : 'News';
+        const categories = Array.isArray(item['categories']) && item['categories'].length > 0
+          ? item['categories'].map((c) => String(c).trim()).filter(Boolean)
+          : [category];
+        const content = typeof item['content'] === 'string' ? item['content'].trim() : '';
+        return {
+          id: String(item['id']).trim(),
+          title: String(item['title']).trim().slice(0, 300),
+          excerpt: typeof item['excerpt'] === 'string' ? item['excerpt'].trim().slice(0, 500) : content.slice(0, 140),
+          content,
+          category,
+          categories,
+          author: typeof item['author'] === 'string' && item['author'].trim() ? item['author'].trim().slice(0, 120) : 'Ga-Sekororo Editorial',
+          date: typeof item['date'] === 'string' && item['date'].trim() ? item['date'].trim() : 'Today',
+          read_time: typeof item['readTime'] === 'string' && item['readTime'].trim() ? item['readTime'].trim() : '3 min read',
+          image_url: sanitizeUrl(item['imageUrl']),
+          is_featured: Boolean(item['isFeatured']),
+          views: Number.isFinite(Number(item['views'])) ? Number(item['views']) : 1,
+          likes: Number.isFinite(Number(item['likes'])) ? Number(item['likes']) : 0,
+        };
+      });
+
+    if (rows.length === 0) {
+      res.json({ success: true, persisted: true, count: 0 });
+      return;
+    }
+
+    const { error } = await supabase.from('stories').upsert(rows, { onConflict: 'id' });
+    if (error) {
+      res.status(500).json({ success: false, persisted: false, error: error.message });
+      return;
+    }
+
+    res.json({ success: true, persisted: true, count: rows.length });
+  } catch (error: unknown) {
+    res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to sync stories') });
+  }
+});
+
 // Create or upsert a story in Supabase
 app.post('/api/stories', async (req, res) => {
   const supabase = getSupabaseClient();
@@ -351,7 +404,7 @@ app.post('/api/stories', async (req, res) => {
   }
 });
 
-// Update an existing story in Supabase
+// Update (or upsert) an existing story in Supabase
 app.patch('/api/stories/:id', async (req, res) => {
   const supabase = getSupabaseClient();
   if (!supabase) {
@@ -372,14 +425,29 @@ app.patch('/api/stories/:id', async (req, res) => {
       updates['categories'] = body.categories.map((c: unknown) => String(c).trim()).filter(Boolean);
     }
     if (typeof body.author === 'string' && body.author.trim()) updates['author'] = body.author.trim().slice(0, 120);
+    if (typeof body.date === 'string' && body.date.trim()) updates['date'] = body.date.trim();
+    if (typeof body.readTime === 'string' && body.readTime.trim()) updates['read_time'] = body.readTime.trim();
     if (typeof body.imageUrl === 'string') updates['image_url'] = sanitizeUrl(body.imageUrl);
     if (typeof body.likes === 'number' && Number.isFinite(body.likes)) updates['likes'] = body.likes;
     if (typeof body.views === 'number' && Number.isFinite(body.views)) updates['views'] = body.views;
 
-    const { error } = await supabase.from('stories').update(updates).eq('id', id);
-    if (error) {
-      res.status(500).json({ success: false, persisted: false, error: error.message });
-      return;
+    if (typeof updates['title'] === 'string' && typeof updates['content'] === 'string') {
+      const { error } = await supabase.from('stories').upsert({
+        id,
+        ...updates,
+        category: updates['category'] ?? 'News',
+        categories: updates['categories'] ?? [updates['category'] ?? 'News'],
+      }, { onConflict: 'id' });
+      if (error) {
+        res.status(500).json({ success: false, persisted: false, error: error.message });
+        return;
+      }
+    } else {
+      const { error } = await supabase.from('stories').update(updates).eq('id', id);
+      if (error) {
+        res.status(500).json({ success: false, persisted: false, error: error.message });
+        return;
+      }
     }
 
     res.json({ success: true, persisted: true });
@@ -408,6 +476,45 @@ app.delete('/api/stories/:id', async (req, res) => {
     res.json({ success: true, persisted: true });
   } catch (error: unknown) {
     res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to delete story') });
+  }
+});
+
+// Create or upsert a gallery item in Supabase
+app.post('/api/gallery', async (req, res) => {
+  const supabase = getSupabaseClient();
+  if (!supabase) {
+    res.json({ success: true, persisted: false });
+    return;
+  }
+
+  try {
+    const body = req.body ?? {};
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 250) : '';
+    const url = sanitizeUrl(body.url, '');
+    if (!title || !url) {
+      res.status(400).json({ success: false, error: 'Title and media URL are required.' });
+      return;
+    }
+
+    const { error } = await supabase.from('gallery_items').upsert({
+      id: typeof body.id === 'string' && body.id.trim() ? body.id.trim() : `g_${Date.now()}`,
+      title,
+      category: typeof body.category === 'string' ? body.category.trim() : 'Local Events',
+      type: body.type === 'video' ? 'video' : 'image',
+      url,
+      thumbnail_url: sanitizeUrl(body.thumbnailUrl, url),
+      description: typeof body.description === 'string' ? body.description.trim().slice(0, 500) : '',
+      date: typeof body.date === 'string' ? body.date.trim() : 'Today',
+    });
+
+    if (error) {
+      res.status(500).json({ success: false, persisted: false, error: error.message });
+      return;
+    }
+
+    res.json({ success: true, persisted: true });
+  } catch (error: unknown) {
+    res.status(500).json({ success: false, error: getErrorMessage(error, 'Failed to save gallery item') });
   }
 });
 
