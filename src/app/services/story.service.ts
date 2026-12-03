@@ -353,7 +353,23 @@ export class StoryService {
       // Ignore unavailable browser storage
     }
 
+    this.openStoryFromQueryParam();
     void this.syncFromSupabase();
+  }
+
+  private openStoryFromQueryParam(): void {
+    if (!isPlatformBrowser(this.platformId)) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const storyId = params.get('story');
+      if (!storyId) return;
+      const found = this.stories().find(s => s.id === storyId);
+      if (found) {
+        this.activeStoryModal.set(found);
+      }
+    } catch {
+      // Ignore URL parsing issues
+    }
   }
 
   private async syncFromSupabase(): Promise<void> {
@@ -414,6 +430,7 @@ export class StoryService {
           this.gallery.set(data.gallery);
         }
         this.saveToStorage();
+        this.openStoryFromQueryParam();
       }
     } catch {
       // Fallback gracefully to local content
