@@ -113,7 +113,7 @@ app.post('/api/storage/upload', async (req, res) => {
       res.status(503).json({
         success: false,
         error:
-          'Supabase API key is not configured yet. Add SUPABASE_SERVICE_ROLE_KEY in Settings > Secrets.',
+          'Supabase API key is not configured on this server. Add SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables (then redeploy) or in AI Studio Settings > Secrets.',
       });
       return;
     }

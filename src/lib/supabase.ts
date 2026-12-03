@@ -6,8 +6,32 @@ export const SUPABASE_BUCKET = process.env['SUPABASE_STORAGE_BUCKET']?.trim() ||
 let cachedClient: SupabaseClient | null = null;
 let cachedKeySignature = '';
 
+function getSecretKey(): string {
+  return (
+    process.env['SUPABASE_SERVICE_ROLE_KEY']?.trim() ||
+    process.env['SUPABASE_SECRET_KEY']?.trim() ||
+    process.env['SUPABASE_SERVICE_KEY']?.trim() ||
+    ''
+  );
+}
+
+function getAnySupabaseKey(): string {
+  return (
+    getSecretKey() ||
+    process.env['SUPABASE_ANON_KEY']?.trim() ||
+    process.env['SUPABASE_PUBLISHABLE_KEY']?.trim() ||
+    process.env['NEXT_PUBLIC_SUPABASE_ANON_KEY']?.trim() ||
+    process.env['NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY']?.trim() ||
+    ''
+  );
+}
+
 export function getSupabaseUrl(): string {
-  const raw = process.env['SUPABASE_URL']?.trim() || DEFAULT_SUPABASE_URL;
+  const raw =
+    process.env['SUPABASE_URL']?.trim() ||
+    process.env['NEXT_PUBLIC_SUPABASE_URL']?.trim() ||
+    process.env['VITE_SUPABASE_URL']?.trim() ||
+    DEFAULT_SUPABASE_URL;
   try {
     const parsed = new URL(raw);
     if (parsed.protocol === 'https:') {
@@ -20,25 +44,16 @@ export function getSupabaseUrl(): string {
 }
 
 export function isSupabaseConfigured(): boolean {
-  const key =
-    process.env['SUPABASE_SERVICE_ROLE_KEY']?.trim() ||
-    process.env['SUPABASE_ANON_KEY']?.trim() ||
-    process.env['SUPABASE_PUBLISHABLE_KEY']?.trim() ||
-    '';
-  return Boolean(key);
+  return Boolean(getAnySupabaseKey());
 }
 
 export function hasServiceRoleKey(): boolean {
-  return Boolean(process.env['SUPABASE_SERVICE_ROLE_KEY']?.trim());
+  return Boolean(getSecretKey());
 }
 
 export function getSupabaseClient(): SupabaseClient | null {
   const url = getSupabaseUrl();
-  const key =
-    process.env['SUPABASE_SERVICE_ROLE_KEY']?.trim() ||
-    process.env['SUPABASE_ANON_KEY']?.trim() ||
-    process.env['SUPABASE_PUBLISHABLE_KEY']?.trim() ||
-    '';
+  const key = getAnySupabaseKey();
 
   if (!key) {
     return null;
